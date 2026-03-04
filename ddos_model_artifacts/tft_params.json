@@ -1,0 +1,10 @@
+{
+  "hidden_size": 32,
+  "attention_head_size": 4,
+  "dropout": 0.1,
+  "hidden_continuous_size": 16,
+  "output_size": 2,
+  "learning_rate": 0.001,
+  "max_encoder_length": 9,
+  "max_prediction_length": 1
+}
