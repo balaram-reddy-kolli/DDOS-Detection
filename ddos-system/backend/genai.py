@@ -4,9 +4,12 @@ Extracted from the notebook's GenAISeverityPredictor for backend use.
 """
 
 import json
+import hashlib
 import logging
 import os
+import threading
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -204,6 +207,19 @@ class SeverityPredictor:
         else:
             self.model_name = "gemini-1.5-flash"
 
+        self.cache_enabled = (
+            os.environ.get("GENAI_CACHE_ENABLED", "1").strip().lower()
+            not in {"0", "false", "no"}
+        )
+        default_cache_path = Path(__file__).resolve().parent / "cache" / "genai_cache.json"
+        self.cache_path = Path(os.environ.get("GENAI_CACHE_PATH", str(default_cache_path)))
+        self._cache_lock = threading.RLock()
+        self._cache: Dict[str, Dict[str, Dict[str, Any]]] = {
+            "severity": {},
+            "deep_analysis": {},
+        }
+        self._load_cache()
+
     # ── LLM ──────────────────────────────────────────────────
 
     @property
@@ -267,6 +283,133 @@ class SeverityPredictor:
                 return lvl
         return "Medium"
 
+    # ── Cache helpers ───────────────────────────────────────
+
+    def _load_cache(self) -> None:
+        if not self.cache_enabled or not self.cache_path.exists():
+            return
+        try:
+            with open(self.cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                severity = data.get("severity", {})
+                deep_analysis = data.get("deep_analysis", {})
+                self._cache["severity"] = severity if isinstance(severity, dict) else {}
+                self._cache["deep_analysis"] = deep_analysis if isinstance(deep_analysis, dict) else {}
+        except Exception as exc:
+            logger.warning("Could not load GenAI cache from %s: %s", self.cache_path, exc)
+
+    def _persist_cache(self) -> None:
+        if not self.cache_enabled:
+            return
+        try:
+            with self._cache_lock:
+                self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self.cache_path.with_suffix(self.cache_path.suffix + ".tmp")
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(self._cache, f, ensure_ascii=True, indent=2)
+                os.replace(tmp_path, self.cache_path)
+        except Exception as exc:
+            logger.warning("Could not persist GenAI cache to %s: %s", self.cache_path, exc)
+
+    def _cache_get(self, section: str, key: str) -> Optional[Dict[str, Any]]:
+        if not self.cache_enabled:
+            return None
+        with self._cache_lock:
+            value = self._cache.get(section, {}).get(key)
+        return value if isinstance(value, dict) else None
+
+    def _cache_set(self, section: str, key: str, value: Dict[str, Any]) -> None:
+        if not self.cache_enabled:
+            return
+        with self._cache_lock:
+            self._cache.setdefault(section, {})[key] = value
+        self._persist_cache()
+
+    @staticmethod
+    def _hash_payload(payload: Dict[str, Any]) -> str:
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _severity_cache_key(
+        self,
+        feature_values: np.ndarray,
+        feature_names: List[str],
+        confidence: float,
+        model_name: str,
+    ) -> str:
+        payload = {
+            "kind": "severity",
+            "provider": self.provider,
+            "model_name": self.model_name,
+            "detector_model": model_name,
+            "confidence": round(float(confidence), 6),
+            "feature_names": feature_names,
+            "feature_values": [round(float(v), 6) for v in np.asarray(feature_values).reshape(-1)],
+        }
+        return self._hash_payload(payload)
+
+    def _deep_analysis_cache_key(
+        self,
+        feature_values: np.ndarray,
+        feature_names: List[str],
+        confidence: float,
+        severity: str,
+        attack_type: str,
+        model_results: Dict[str, Any],
+    ) -> str:
+        model_snapshot_keys = [
+            "rf_prediction", "rf_confidence", "xgb_prediction", "xgb_confidence",
+            "lstm_prediction", "lstm_confidence", "tft_prediction", "tft_confidence",
+            "final_prediction", "confidence", "label", "severity",
+        ]
+        payload = {
+            "kind": "deep_analysis",
+            "provider": self.provider,
+            "model_name": self.model_name,
+            "confidence": round(float(confidence), 6),
+            "severity": severity,
+            "attack_type": attack_type,
+            "feature_names": feature_names,
+            "feature_values": [round(float(v), 6) for v in np.asarray(feature_values).reshape(-1)],
+            "model_results": {k: model_results.get(k) for k in model_snapshot_keys},
+        }
+        return self._hash_payload(payload)
+
+    def _load_cached_severity(self, cache_key: str) -> Optional[SeverityResult]:
+        cached = self._cache_get("severity", cache_key)
+        if not cached:
+            return None
+        try:
+            result = SeverityResult(**cached)
+            result.source = "cache"
+            return result
+        except Exception as exc:
+            logger.warning("Invalid cached severity entry for key %s: %s", cache_key[:8], exc)
+            return None
+
+    def _save_cached_severity(self, cache_key: str, result: SeverityResult) -> None:
+        data = result.to_dict()
+        data["source"] = "genai"
+        self._cache_set("severity", cache_key, data)
+
+    def _load_cached_analysis(self, cache_key: str) -> Optional[AnalysisResult]:
+        cached = self._cache_get("deep_analysis", cache_key)
+        if not cached:
+            return None
+        try:
+            result = AnalysisResult(**cached)
+            result.source = "cache"
+            return result
+        except Exception as exc:
+            logger.warning("Invalid cached analysis entry for key %s: %s", cache_key[:8], exc)
+            return None
+
+    def _save_cached_analysis(self, cache_key: str, result: AnalysisResult) -> None:
+        data = result.to_dict()
+        data["source"] = "genai"
+        self._cache_set("deep_analysis", cache_key, data)
+
     # ── Prediction ───────────────────────────────────────────
 
     def predict(
@@ -277,6 +420,13 @@ class SeverityPredictor:
         model_name: str = "Ensemble",
     ) -> SeverityResult:
         """Predict severity for a single sample."""
+        cache_key = self._severity_cache_key(
+            feature_values=feature_values,
+            feature_names=feature_names,
+            confidence=confidence,
+            model_name=model_name,
+        )
+
         if self.has_api_key:
             try:
                 summary = _fmt_features(feature_names, feature_values.tolist())
@@ -286,7 +436,7 @@ class SeverityPredictor:
                 )
                 raw = self._call_llm(prompt)
                 d = self._parse_json(raw)
-                return SeverityResult(
+                result = SeverityResult(
                     severity=self._validate_severity(d.get("severity", "Medium")),
                     attack_type=d.get("attack_type", "Unknown"),
                     explanation=d.get("explanation", ""),
@@ -295,8 +445,19 @@ class SeverityPredictor:
                     source="genai",
                     raw_response=raw,
                 )
+                self._save_cached_severity(cache_key, result)
+                return result
             except Exception as exc:
+                cached = self._load_cached_severity(cache_key)
+                if cached is not None:
+                    logger.info("LLM call failed (%s), using cached severity output", exc)
+                    return cached
                 logger.warning("LLM call failed (%s), using rule-based fallback", exc)
+
+        cached = self._load_cached_severity(cache_key)
+        if cached is not None:
+            logger.info("Using cached severity output (API unavailable)")
+            return cached
 
         return self._rule_based(feature_values, feature_names, confidence)
 
@@ -327,6 +488,15 @@ class SeverityPredictor:
         model_results: Dict[str, Any],
     ) -> AnalysisResult:
         """Run a deep LLM-powered analysis on a detected attack."""
+        cache_key = self._deep_analysis_cache_key(
+            feature_values=feature_values,
+            feature_names=feature_names,
+            confidence=confidence,
+            severity=severity,
+            attack_type=attack_type,
+            model_results=model_results,
+        )
+
         summary = _fmt_features(feature_names, feature_values.tolist(), top_k=20)
 
         # Build model breakdown string
@@ -361,7 +531,7 @@ class SeverityPredictor:
                 )
                 raw = self._call_llm(prompt)
                 d = self._parse_json(raw)
-                return AnalysisResult(
+                result = AnalysisResult(
                     attack_profile=d.get("attack_profile", ""),
                     attack_vector=d.get("attack_vector", ""),
                     mitre_tactics=d.get("mitre_tactics", []),
@@ -378,8 +548,19 @@ class SeverityPredictor:
                     executive_summary=d.get("executive_summary", ""),
                     source="genai",
                 )
+                self._save_cached_analysis(cache_key, result)
+                return result
             except Exception as exc:
+                cached = self._load_cached_analysis(cache_key)
+                if cached is not None:
+                    logger.info("Deep analysis LLM call failed (%s), using cached output", exc)
+                    return cached
                 logger.warning("Deep analysis LLM call failed (%s), using rule-based", exc)
+
+        cached = self._load_cached_analysis(cache_key)
+        if cached is not None:
+            logger.info("Using cached deep analysis output (API unavailable)")
+            return cached
 
         # Rule-based fallback for deep analysis
         return self._rule_deep_analysis(feature_values, feature_names, confidence, severity, attack_type)

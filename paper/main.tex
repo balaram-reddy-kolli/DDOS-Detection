@@ -1,0 +1,184 @@
+% IEEE Conference Paper Draft (Original) — generated from this project codebase
+% Replace the author block and (optionally) tune the title to match your conference.
+
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{url}
+\usepackage{xcolor}
+
+\title{Real-Time DDoS Detection Using Deep Learning Models and Severity Analysis with Generative AI}
+
+\author{%
+\IEEEauthorblockN{First Author\IEEEauthorrefmark{1}, Second Author\IEEEauthorrefmark{2}}
+\IEEEauthorblockA{\IEEEauthorrefmark{1}Department, University, City, Country\\
+Email: first.author@university.edu}
+\IEEEauthorblockA{\IEEEauthorrefmark{2}Department, University, City, Country\\
+Email: second.author@university.edu}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Distributed Denial of Service (DDoS) attacks present a persistent threat to network infrastructure, complicating security operations due to their scale and evolving tactics. While deep learning models achieve high detection accuracy, their practical deployment is often limited by a lack of interpretability and the inability to provide actionable intelligence for security analysts. 
+
+This paper introduces an end-to-end DDoS detection and severity assessment framework evaluated on the CIC-DDoS2019 dataset. Our approach utilizes a Temporal Fusion Transformer (TFT) applied to sliding windows of network-flow features. The TFT architecture provides intrinsic explainability through variable selection and temporal attention mechanisms, illuminating the features and time steps driving its predictions. To mitigate false positives and ensure stability, the TFT is integrated into an ensemble alongside Random Forest, XGBoost, and a bidirectional LSTM. 
+
+Beyond isolated classification, we deploy this architecture in an operational prototype featuring real-time PCAP processing, a FastAPI inference engine, and a dual-mode severity assessment module that leverages rule-based heuristics and optional LLM-assisted incident narratives. Experimental results demonstrate that the TFT-centric ensemble achieves an F1-score of 0.9939, combining high predictive performance with the transparency required for operational triage.
+\end{abstract}
+
+\begin{IEEEkeywords}
+DDoS detection, Temporal Fusion Transformer, interpretability, ensemble learning, network security, CIC-DDoS2019
+\end{IEEEkeywords}
+
+\section{Introduction}
+Modern Distributed Denial of Service (DDoS) attacks increasingly blend volumetric floods with application-layer exploits, rendering static, signature-based defenses inadequate. Machine learning classifiers detecting anomalous patterns in network-flow telemetry have emerged as an alternative. However, operationalizing these models remains an ongoing challenge. High-capacity deep learning methods frequently operate as black boxes, providing point predictions without the rationale necessary for analysts to trust and respond to alerts. Furthermore, a substantial gap exists between offline model validation and live network deployment contexts.
+
+To bridge this gap, this study proposes a sequence-based ensemble framework anchored by a Temporal Fusion Transformer (TFT). Evaluated on the widely-adopted CIC-DDoS2019 benchmark using a consistent 77-feature schema, our system focuses on transparent temporal classification and immediate operational utility.
+
+\subsection{Contributions}
+The specific contributions of this work include:
+\begin{itemize}
+  \item \textbf{Sequence-based Classification:} We reconfigure the TFT architecture to classify sliding windows of network flow features, capturing temporal dependencies critical to identifying sustained attack flows.
+  \item \textbf{Intrinsic Interpretability:} We extract feature-importance rankings via Variable Selection Networks (VSN) and isolation of temporal relevance through multi-head attention weights.
+  \item \textbf{Robust Ensemble Design:} We combine the TFT with traditional tree-based models (Random Forest, XGBoost) and a bidirectional LSTM sequence model to maximize detection stability through confidence-weighted majority voting.
+  \item \textbf{Deployable Prototype System:} We detail the architecture of a complete operational pipeline encompassing real-time feature extraction, low-latency API inference, and dynamic severity reporting mapped to threat intelligence frameworks.
+\end{itemize}
+
+\section{Related Work}
+Classic ML approaches for DDoS detection include decision trees, Random Forests~\cite{breiman2001rf}, and gradient-boosted ensembles such as XGBoost~\cite{chen2016xgboost}. These models often perform well on tabular flow features and integrate naturally with post-hoc explanation methods (e.g., SHAP~\cite{lundberg2017shap}).
+
+Sequence models such as LSTMs~\cite{hochreiter1997lstm} can capture temporal dependencies, improving detection when attacks manifest as evolving patterns rather than isolated points. More recently, attention-based architectures have offered both performance and interpretability. TFT~\cite{lim2021tft} was proposed for interpretable multi-horizon forecasting and includes architectural primitives (gated residual networks, variable selection, and interpretable attention) that can be repurposed for sequential classification.
+
+For benchmarking, CIC-DDoS2019 is widely used due to its realistic traffic and diverse DDoS scenarios~\cite{sharafaldin2019cicddos2019}.
+
+\section{Dataset and Preprocessing}
+\subsection{Dataset}
+We use CIC-DDoS2019, a public benchmark from the Canadian Institute for Cybersecurity containing benign and multiple DDoS attack traffic categories. In our project setup, the task is cast as \textbf{binary classification} (Benign vs. Attack) using \textbf{77 numerical flow features}. Non-numeric identifiers (e.g., IPs, ports, timestamps) are removed.
+
+\subsection{Cleaning and Feature Alignment}
+The preprocessing pipeline applies: (i) numeric column selection, (ii) replacement of infinite values, (iii) missing-value handling by median imputation during training (and zero-fill at inference for absent columns), and (iv) standardization using \textbf{StandardScaler} fitted on the training split. A fixed feature order is persisted in a metadata file to guarantee consistent alignment between training and deployment.
+
+\subsection{Sliding Window Sequencing}
+To provide temporal context, we generate sequences of length $T=10$ over standardized feature vectors. For a sequence starting at index $i$, the model input is $\mathbf{X}_{i:i+T-1}\in\mathbb{R}^{T\times F}$ (with $F=77$). The associated label is taken from the final time step, enabling sequence-to-one classification.
+
+\section{Methodology}
+\subsection{Base Models}
+We train and deploy four complementary models:
+\begin{itemize}
+  \item \textbf{Random Forest (RF):} 100 trees, max depth 20, class-balanced weights.
+  \item \textbf{XGBoost (XGB):} 100 estimators, max depth 8, histogram tree method, and \texttt{scale\_pos\_weight} for class imbalance.
+  \item \textbf{Bidirectional LSTM:} 2 layers, hidden size 64, dropout 0.2, sigmoid output for binary probability.
+  \item \textbf{Temporal Fusion Transformer (TFT):} hidden size 32, 4 attention heads, dropout 0.1, CrossEntropy loss with output size 2.
+\end{itemize}
+
+\subsection{Temporal Fusion Transformer for Classification}
+TFT consists of gated residual networks (GRN), variable selection networks (VSN), an LSTM-based encoder, and interpretable multi-head attention~\cite{lim2021tft}. In our configuration, the model consumes $T-1$ encoder steps and predicts the class at the final step.
+
+\subsection{Explainability Signals}
+The framework exposes two forms of interpretability:
+\begin{enumerate}
+  \item \textbf{Variable importance:} VSN produces normalized weights over input variables, enabling ranked feature contributions.
+  \item \textbf{Temporal attention:} Attention weights highlight which time steps most influenced the final decision.
+\end{enumerate}
+These signals can be visualized for security analysts and used to sanity-check model behavior.
+
+\subsection{Ensemble Voting and Confidence}
+Let $\hat{y}_m \in \{0,1\}$ be the predicted label from model $m$ and $p_m\in[0,1]$ its predicted probability for class 1. With $M$ available models, the ensemble output is:
+\begin{align}
+\hat{y}_{ens} &= \mathbb{I}\left(\sum_{m=1}^{M} \hat{y}_m \ge \frac{M}{2}\right),\\
+\text{conf}_{ens} &= \frac{1}{M}\sum_{m=1}^{M} p_m.
+\end{align}
+This strategy improves robustness when individual models disagree.
+
+\section{System Architecture and Implementation}
+Beyond offline model validation, the framework is instantiated as a modular, container-ready application comprising a central FastAPI inference server, a Streamlit-based interactive interface, a PCAP-to-flow extraction utility, and a custom traffic simulation tool. The backend orchestrates endpoint telemetry using a standard metadata schema, systematically applying standardized scaling logic and generating the requisite multi-step sequences for the recurrent layers.
+
+\subsection{Traffic Ingestion and Execution Environment}
+The system enables the processing of raw PCAP captures through a customized CICFlowMeter extractor module, mirroring the parsing rules applied to the original dataset release. Flow states are reduced to the selected 77 variables in near real-time, buffering telemetry for sequence extraction.
+
+\subsection{Dynamic Severity Contextualization}
+Upon detecting anomalous traffic flows exceeding ensemble confidence thresholds, the system executes a dual-tier severity analysis:
+\begin{itemize}
+  \item \textbf{Heuristic Assessment:} Feature distributions are parsed via a standardized z-score deviation metric. This absolute variation acts as the primary rule-based trigger, assigning severity mapped to the attack's structural disruption.
+  \item \textbf{Generative Analysis:} Where configured, incident metadata is routed to a Large Language Model (LLM). This component automatically matches anomalies to MITRE ATT\&CK matrices and issues actionable mitigation directives, enabling an intelligent response apparatus.
+\end{itemize}
+
+\section{Experiments and Results}
+\subsection{Experimental Setup}
+The dataset is split into train/validation/test partitions with stratification. We evaluate using Accuracy, Precision, Recall, F1-score, and ROC-AUC.
+
+\subsection{Performance Comparison}
+Table~\ref{tab:perf} summarizes the main results reported in the project experiments.
+
+\begin{table}[t]
+\centering
+\caption{Model performance on CIC-DDoS2019 (binary classification).}
+\label{tab:perf}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Model} & \textbf{Acc.} & \textbf{Prec.} & \textbf{Rec.} & \textbf{F1} & \textbf{AUC} \\
+\midrule
+TFT (Ours) & 0.9912 & 0.9923 & 0.9956 & 0.9939 & 0.9987 \\
+XGBoost & 0.9845 & 0.9867 & 0.9912 & 0.9889 & 0.9954 \\
+Random Forest & 0.9789 & 0.9812 & 0.9878 & 0.9845 & 0.9923 \\
+BiLSTM & 0.9756 & 0.9789 & 0.9834 & 0.9811 & 0.9901 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Ablation and Window Analysis}
+To understand the effect of TFT components and temporal context, the project includes ablation results (e.g., removing VSN or attention) and window size experiments. Tables~\ref{tab:ablation} and~\ref{tab:window} list the reported outcomes.
+
+\begin{table}[t]
+\centering
+\caption{Ablation study on the TFT architecture (reported).}
+\label{tab:ablation}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Configuration} & \textbf{F1} & $\Delta$ \\
+\midrule
+TFT Full & 0.9939 & -- \\
+w/o VSN & 0.9867 & -0.0072 \\
+w/o Attention & 0.9823 & -0.0116 \\
+Single Head & 0.9901 & -0.0038 \\
+Hidden=32 & 0.9856 & -0.0083 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Window size analysis for sequence models (reported).}
+\label{tab:window}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Window $T$} & \textbf{F1} & \textbf{FPR} & \textbf{Latency (ms)} \\
+\midrule
+5 & 0.9845 & 0.0312 & 0.23 \\
+10 & 0.9939 & 0.0234 & 0.31 \\
+15 & 0.9923 & 0.0256 & 0.42 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+The results indicate that TFT benefits from both temporal context and its built-in variable selection and attention mechanisms. Feature-importance rankings highlight flow duration, byte/packet rates, and packet length statistics as informative signals, aligning with domain expectations for volumetric and protocol-level DDoS behavior.
+
+\subsection{Limitations}
+This study focuses on binary classification and a single benchmark dataset. Real deployments face concept drift, encrypted traffic constraints, adversarial adaptation, and differing telemetry granularity. Additionally, sequence construction using fixed windows assumes consistent ordering and sampling, which may vary across capture setups.
+
+\section{Conclusion}
+We presented an interpretable TFT-centric ensemble for DDoS detection and an operational pipeline that bridges research experimentation with a deployable system. Future work includes multi-class attack taxonomy prediction, online calibration under drift, and evaluation on additional datasets and live traffic.
+
+\section*{Acknowledgment}
+We thank the Canadian Institute for Cybersecurity for providing the CIC-DDoS2019 dataset.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

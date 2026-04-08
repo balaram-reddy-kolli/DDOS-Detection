@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from backend.genai import SeverityPredictor, SeverityResult, AnalysisResult
 from backend.inference import ModelRegistry
 from backend.preprocess import Preprocessor
+from backend.severity import classify_severity, classify_batch, get_mitigations
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -118,6 +119,10 @@ class BatchPredictionRow(BaseModel):
     label: str
     confidence: float
     severity: Optional[str] = None
+    severity_points: Optional[float] = None
+    severity_text: Optional[str] = None
+    attack_type: Optional[str] = None
+    severity_source: Optional[str] = None
     rf_prediction: Optional[int] = None
     xgb_prediction: Optional[int] = None
     lstm_prediction: Optional[int] = None
@@ -263,25 +268,38 @@ async def predict_batch(file: UploadFile = File(...)):
         raw = registry.predict_all(X_scaled, X_seq)
 
         rows: List[BatchPredictionRow] = []
-        final_preds = raw.get("final_prediction", [0] * len(df))
-        confs = raw.get("confidence", [0.5] * len(df))
+        n = len(df)
+        final_preds = raw.get("final_prediction", [0] * n)
+        confs = raw.get("confidence", [0.5] * n)
 
-        for i in range(len(df)):
+        # Pad shorter sequence-model outputs (LSTM/TFT use sliding windows)
+        def _pad(lst, length, fill=None):
+            if lst is None:
+                return [fill] * length
+            if len(lst) < length:
+                return [fill] * (length - len(lst)) + list(lst)
+            return list(lst)
+
+        rf_preds = _pad(raw.get("rf_prediction"), n)
+        xgb_preds = _pad(raw.get("xgb_prediction"), n)
+        lstm_preds = _pad(raw.get("lstm_prediction"), n)
+
+        for i in range(n):
             p = final_preds[i]
             rows.append(BatchPredictionRow(
                 index=i,
                 final_prediction=p,
                 label="Attack" if p == 1 else "Benign",
                 confidence=confs[i],
-                rf_prediction=raw.get("rf_prediction", [None] * len(df))[i],
-                xgb_prediction=raw.get("xgb_prediction", [None] * len(df))[i],
-                lstm_prediction=raw.get("lstm_prediction", [None] * len(df))[i],
+                rf_prediction=rf_preds[i],
+                xgb_prediction=xgb_preds[i],
+                lstm_prediction=lstm_preds[i],
             ))
 
         # Optional: severity for attacks
         attack_indices = [i for i, p in enumerate(final_preds) if p == 1]
         if attack_indices and severity_predictor is not None:
-            sample_idx = attack_indices[:200]  # cap
+            sample_idx = attack_indices[:20]  # cap to avoid long API wait
             attack_features = X_scaled[sample_idx]
             attack_confs = np.array(confs)[sample_idx]
             sev_results = severity_predictor.predict_batch(
@@ -290,6 +308,10 @@ async def predict_batch(file: UploadFile = File(...)):
             )
             for j, idx in enumerate(sample_idx):
                 rows[idx].severity = sev_results[j].severity
+                rows[idx].severity_points = sev_results[j].risk_score
+                rows[idx].severity_text = sev_results[j].explanation
+                rows[idx].attack_type = sev_results[j].attack_type
+                rows[idx].severity_source = sev_results[j].source
 
         attack_count = sum(1 for r in rows if r.final_prediction == 1)
         return BatchResponse(
@@ -341,3 +363,97 @@ async def analyze_attack(body: AnalyzeInput):
     except Exception as e:
         logger.error("Analysis error: %s", traceback.format_exc())
         raise HTTPException(500, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# Simulation & Capture Endpoints
+# ---------------------------------------------------------------------------
+
+class SimulationConfig(BaseModel):
+    """Configuration for traffic simulation."""
+    target_url: str = "http://127.0.0.1:8888"
+    profile: str = "get_flood"
+    threads: int = 10
+    duration: int = 30
+    rate_per_thread: float = 50.0
+
+
+class FlowExtractionRequest(BaseModel):
+    """Request to extract flows from a PCAP file."""
+    pcap_path: str
+    output_csv: str = "flows/generated_flows.csv"
+    use_cicflowmeter: bool = True
+    flow_timeout: float = 120.0
+
+
+@app.post("/simulate")
+async def start_simulation(config: SimulationConfig):
+    """Start a traffic simulation in a background thread."""
+    import threading
+    try:
+        from simulation.http_flood import run_attack
+        thread = threading.Thread(
+            target=run_attack,
+            kwargs={
+                "target": config.target_url,
+                "profile_name": config.profile,
+                "num_threads": config.threads,
+                "duration": config.duration,
+                "rate_per_thread": config.rate_per_thread,
+            },
+            daemon=True,
+        )
+        thread.start()
+        return {
+            "status": "started",
+            "message": f"Simulation started: {config.profile} attack with {config.threads} threads for {config.duration}s",
+            "config": config.model_dump(),
+        }
+    except ImportError:
+        raise HTTPException(500, "Simulation module not available")
+    except Exception as e:
+        logger.error("Simulation error: %s", traceback.format_exc())
+        raise HTTPException(500, detail=str(e))
+
+
+@app.post("/extract_flows")
+async def extract_flows_endpoint(req: FlowExtractionRequest):
+    """Extract flow features from a PCAP file."""
+    try:
+        from flows.extract import extract_flows, validate_and_align
+        # Strip surrounding quotes from paths (common copy-paste issue)
+        clean_pcap = req.pcap_path.strip().strip('"').strip("'")
+        clean_output = req.output_csv.strip().strip('"').strip("'")
+        output = extract_flows(
+            pcap_path=clean_pcap,
+            output_csv=clean_output,
+            use_cicflowmeter=req.use_cicflowmeter,
+            flow_timeout=req.flow_timeout,
+        )
+        df = pd.read_csv(output)
+        return {
+            "status": "success",
+            "output_csv": output,
+            "num_flows": len(df),
+            "num_features": df.shape[1],
+        }
+    except ImportError:
+        raise HTTPException(500, "Flow extraction module not available (install scapy)")
+    except FileNotFoundError:
+        raise HTTPException(404, f"PCAP file not found: {req.pcap_path}")
+    except Exception as e:
+        logger.error("Flow extraction error: %s", traceback.format_exc())
+        raise HTTPException(500, detail=str(e))
+
+
+@app.get("/mitigations/{severity}")
+async def get_mitigation_recommendations(severity: str):
+    """Get mitigation recommendations for a severity level."""
+    valid = ["Critical", "High", "Medium", "Low"]
+    severity_cap = severity.capitalize()
+    if severity_cap not in valid:
+        raise HTTPException(400, f"Invalid severity. Choose from: {valid}")
+    return {
+        "severity": severity_cap,
+        "mitigations": get_mitigations(severity_cap),
+    }
